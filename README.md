@@ -41,6 +41,10 @@ state = layer.init_state(batch_size=2)
 y_t, state = layer.step(x[:, 0], state)
 ```
 
+## Benchmark
+
+See [ArbiterDeltaNet_Titans_SDM_Benchmark.ipynb](ArbiterDeltaNet_Titans_SDM_Benchmark.ipynb) for a self-contained, state-matched (`~143.5–144.0 KB/item` at `d_model=256`) multi-seed benchmark comparing ArbiterDeltaNet (4 dense heads and 2+2 dense/sparse hybrids) against Google's Titans-MAG and Sparse Delta Memory (SDM).
+
 ## Citation
 
 If you use ArbiterDeltaNet in your work, please cite:
