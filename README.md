@@ -40,3 +40,16 @@ y = layer(x)
 state = layer.init_state(batch_size=2)
 y_t, state = layer.step(x[:, 0], state)
 ```
+
+## Citation
+
+If you use ArbiterDeltaNet in your work, please cite:
+
+```bibtex
+@software{lam2026arbiterdeltanet,
+  author = {Lam, Hilbert},
+  title  = {ArbiterDeltaNet},
+  year   = {2026},
+  url    = {https://github.com/Chokyotager/ArbiterDeltaNet}
+}
+```

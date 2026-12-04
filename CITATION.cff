@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+title: ArbiterDeltaNet
+message: "If you use ArbiterDeltaNet in your work, please cite this repository."
+type: software
+authors:
+  - given-names: Hilbert
+    family-names: Lam
+repository-code: "https://github.com/Chokyotager/ArbiterDeltaNet"
+url: "https://github.com/Chokyotager/ArbiterDeltaNet"
+date-released: 2026-12-04
