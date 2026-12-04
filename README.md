@@ -14,9 +14,9 @@
 3. **Arbiter Coupling**:
    - **Surprise-gated writing**: Window prediction error modulates Tier 2's write strength via `b_logits = bgate(x) + ub * nerr`, focusing archive writes on information the local window could not predict.
    - **Sink-gated reading**: Blends Tier 1 and Tier 2 via `(1 - sink * rt) * rw + (sink * rt) * yd` (with `rt = σ(rlin(x))`), trusting the local window on hits and routing to the archive on misses.
-4. **Tier 2 — Hybrid Long-Term Archive**: Splits heads into $H = H_d + H_s$, concatenated and normalized with `RMSNorm`:
+4. **Tier 2 — Hybrid Long-Term Archive**: Splits heads into $H = H_d + H_s$ (default: all dense, 4 dense heads recommended), concatenated and normalized with `RMSNorm`:
    - **Dense Delta Archive** ($H_d$ heads): Gated delta rule ($S \in \mathbb{R}^{E \times E}$ per head) with two-timescale decay (per-channel slow decay + per-head scalar flush) and an overflow-safe 4D-factored chunkwise solver.
-   - **Sparse Delta Memory (SDM)** ($H_s$ heads): Slot memory ($M \in \mathbb{R}^{N \times E}$, where $N = p^2$ for `p = pkm_dim`) with product-key top-$k$ write/read addressing and a chunkwise parallel scan.
+   - **Sparse Delta Memory (SDM)** ($H_s$ heads, optional): Slot memory ($M \in \mathbb{R}^{N \times E}$, where $N = p^2$ for `p = pkm_dim`) with product-key top-$k$ write/read addressing and a chunkwise parallel scan. *(Note: early tests show sparse heads to be less performant than dense heads.)*
 
 ## Quick Usage
 
@@ -26,8 +26,10 @@ Supports both chunkwise-parallel training (`forward`) and $O(1)$-per-step recurr
 import torch
 from adn import ArbiterDeltaNet, ArbiterDeltaNetConfig
 
-# Hybrid config: 2 dense delta heads + 2 sparse SDM heads
-cfg = ArbiterDeltaNetConfig(d_model=256, n_heads=4, n_dense_heads=2)
+# Default (recommended): 4 dense delta heads
+cfg = ArbiterDeltaNetConfig(d_model=256, n_heads=4)
+# Optional hybrid (e.g., 3 dense + 1 sparse SDM head):
+# cfg = ArbiterDeltaNetConfig(d_model=256, n_heads=4, n_dense_heads=3)
 layer = ArbiterDeltaNet(cfg)
 
 # Parallel forward pass (training)
