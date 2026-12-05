@@ -6,21 +6,21 @@
 
 ## How It Works
 
-1. **Shared Frontend**: Projects input $x$ to $Q, K, V$ followed by a causal depthwise `Conv1d` ($k=4$) + `SiLU`. Keys and values are cached in a `bf16` ring buffer of length $W$.
-2. **Tier 1 — Sliding-Window Attention (Local Cache & Arbiter)**: Runs exact causal softmax attention over the last $W$ tokens (L2-normalized $Q, K$, learned scale $\tau$, and relative age bias) with an extra **0-logit attention sink**. It outputs:
+1. **Shared Frontend**: Projects input `x` to `Q, K, V` followed by a causal depthwise `Conv1d` (`k = 4`) + `SiLU`. Keys and values are cached in a `bf16` ring buffer of length `W`.
+2. **Tier 1 — Sliding-Window Attention (Local Cache & Arbiter)**: Runs exact causal softmax attention over the last `W` tokens (L2-normalized `Q, K`, learned scale `τ`, and relative age bias) with an extra **0-logit attention sink**. It outputs:
    - `rw`: local window readout.
-   - `sink` $\in (0, 1)$: attention mass on the sink, indicating a local window miss.
-   - `nerr`: causal window prediction error $\|v - r_w\|^2$ (excluding self-attention).
+   - `sink ∈ (0, 1)`: attention mass on the sink, indicating a local window miss.
+   - `nerr`: causal window prediction error `MSE(v, rw_past)` (excluding self-attention).
 3. **Arbiter Coupling**:
    - **Surprise-gated writing**: Window prediction error modulates Tier 2's write strength via `b_logits = bgate(x) + ub * nerr`, focusing archive writes on information the local window could not predict.
    - **Sink-gated reading**: Blends Tier 1 and Tier 2 via `(1 - sink * rt) * rw + (sink * rt) * yd` (with `rt = σ(rlin(x))`), trusting the local window on hits and routing to the archive on misses.
 4. **Tier 2 — Long-Term Delta Archive**:
-   - **Dense Delta Archive** ([adn.py](adn.py), default 4 dense heads): Gated delta rule ($S \in \mathbb{R}^{E \times E}$ per head) with two-timescale decay (per-channel slow decay + per-head scalar flush) and an overflow-safe 4D-factored chunkwise solver. Optional Sparse Delta Memory (SDM) heads ($M \in \mathbb{R}^{N \times E}$, $N = p^2$ for `p = pkm_dim`) are supported via `n_dense_heads`, though early tests show sparse heads to be less performant than dense heads.
-   - **ADN + Gated DeltaNet-2** ([adn_gdn2.py](adn_gdn2.py), strongest variant): Composes Tier-1 arbitration with Gated DeltaNet-2's decoupled channel-wise erase ($b_t$) and write ($w_t$) gates inside the same 4D-factored chunk solve, achieving >99.3% across all 9 runs on Mixed-256, Long-512, and DocSwitch-256.
+   - **Dense Delta Archive** ([adn.py](adn.py), default 4 dense heads): Gated delta rule (`E × E` state per head) with two-timescale decay (per-channel slow decay + per-head scalar flush) and an overflow-safe 4D-factored chunkwise solver. Optional Sparse Delta Memory (SDM) heads (`N × E` state, `N = pkm_dim²`) are supported via `n_dense_heads`, though early tests show sparse heads to be less performant than dense heads.
+   - **ADN + Gated DeltaNet-2** ([adn_gdn2.py](adn_gdn2.py), strongest variant): Composes Tier-1 arbitration with Gated DeltaNet-2's decoupled channel-wise erase (`b_t`) and write (`w_t`) gates inside the same 4D-factored chunk solve, achieving >99.3% across all 9 runs on Mixed-256, Long-512, and DocSwitch-256.
 
 ## Quick Usage
 
-Both modules support chunkwise-parallel training (`forward`) and $O(1)$-per-step recurrent inference (`step`):
+Both modules support chunkwise-parallel training (`forward`) and `O(1)`-per-step recurrent inference (`step`):
 
 ```python
 import torch
