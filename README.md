@@ -41,9 +41,11 @@ state = layer.init_state(batch_size=2)
 y_t, state = layer.step(x[:, 0], state)
 ```
 
-## Benchmark
+## Paper & Benchmarks
 
-See [ArbiterDeltaNet_Titans_SDM_Benchmark.ipynb](ArbiterDeltaNet_Titans_SDM_Benchmark.ipynb) for a self-contained, state-matched (`~143.5–144.0 KB/item` at `d_model=256`) multi-seed benchmark comparing ArbiterDeltaNet (4 dense heads and 2+2 dense/sparse hybrids) against Google's Titans-MAG and Sparse Delta Memory (SDM).
+- **Preprint**: [ArbiterDeltaNet_manuscript.pdf](ArbiterDeltaNet_manuscript.pdf) — *ArbiterDeltaNet: attention-sink and causal-error arbitration for fixed-state sequence modelling*
+- **Main Benchmark**: [ArbiterDeltaNet_Titans_SDM_Benchmark.ipynb](ArbiterDeltaNet_Titans_SDM_Benchmark.ipynb) — State-matched (`~143.5–144.0 KB/item` at `d_model=256`) multi-seed MQAR & systems benchmark comparing ArbiterDeltaNet (4+0 dense and 2+2 hybrid) against Google's Titans-MAG and Sparse Delta Memory (SDM).
+- **Ablations & Baselines**: [ArbiterDeltaNet_Ablations_and_Baselines.ipynb](ArbiterDeltaNet_Ablations_and_Baselines.ipynb) — Controlled multi-seed component ablations (sink routing, causal surprise, rapid flush) alongside pure Gated DeltaNet and elevated inner-LR Titans-MAG baselines.
 
 ## Citation
 
