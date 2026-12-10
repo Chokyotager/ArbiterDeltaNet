@@ -309,33 +309,34 @@ class ArbiterDeltaNet(nn.Module):
         n_pad = n + pad
         j = c + w - 1
 
-        qp = F.pad(q, (0, 0, 0, 0, 0, pad))
-        kp = F.pad(k, (0, 0, 0, 0, w - 1, pad))
-        vp = F.pad(v, (0, 0, 0, 0, w - 1, pad))
-        bias = self.age_bias.float()[:, self.win_cj]  # (H, C, J)
-        tau = self.tau.float().view(1, h, 1, 1)
-        sink_zero = q.new_zeros((b, h, c, 1), dtype=torch.float32)
+        with torch.amp.autocast(device_type=q.device.type, enabled=False):
+            qp = F.pad(q.float(), (0, 0, 0, 0, 0, pad))
+            kp = F.pad(k.float(), (0, 0, 0, 0, w - 1, pad))
+            vp = F.pad(v.float(), (0, 0, 0, 0, w - 1, pad))
+            bias = self.age_bias.float()[:, self.win_cj]  # (H, C, J)
+            tau = self.tau.float().view(1, h, 1, 1)
+            sink_zero = q.new_zeros((b, h, c, 1), dtype=torch.float32)
 
-        outs, sinks, w_selfs = [], [], []
-        for s in range(0, n_pad, c):
-            qc = qp[:, s:s + c].float()
-            ks = kp[:, s:s + j].float()
-            vs = vp[:, s:s + j].float()
-            if self.cfg.win_l2n:
-                qc = l2_norm(qc, self.cfg.eps)
-                ks = l2_norm(ks, self.cfg.eps)
-            sc = torch.einsum("bche,bjhe->bhcj", qc, ks) * tau + bias.unsqueeze(0)
-            valid = self.win_band[None, None] & ((self.win_js + s) >= (w - 1))[None, None, :]
-            sc = sc.masked_fill(~valid, float("-inf"))
-            weights = torch.softmax(torch.cat((sc, sink_zero), dim=-1), dim=-1)
-            outs.append(torch.einsum("bhcj,bjhe->bche", weights[:, :, :, :j], vs))
-            sinks.append(weights[:, :, :, j])
-            w_selfs.append(weights[:, :, self.win_c_idx, self.win_self_j])
+            outs, sinks, w_selfs = [], [], []
+            for s in range(0, n_pad, c):
+                qc = qp[:, s:s + c]
+                ks = kp[:, s:s + j]
+                vs = vp[:, s:s + j]
+                if self.cfg.win_l2n:
+                    qc = l2_norm(qc, self.cfg.eps)
+                    ks = l2_norm(ks, self.cfg.eps)
+                sc = torch.einsum("bche,bjhe->bhcj", qc, ks) * tau + bias.unsqueeze(0)
+                valid = self.win_band[None, None] & ((self.win_js + s) >= (w - 1))[None, None, :]
+                sc = sc.masked_fill(~valid, float("-inf"))
+                weights = torch.softmax(torch.cat((sc, sink_zero), dim=-1), dim=-1)
+                outs.append(torch.einsum("bhcj,bjhe->bche", weights[:, :, :, :j], vs))
+                sinks.append(weights[:, :, :, j])
+                w_selfs.append(weights[:, :, self.win_c_idx, self.win_self_j])
 
-        rw = torch.cat(outs, dim=1)[:, :n]
-        sink = torch.cat(sinks, dim=2).permute(0, 2, 1)[:, :n]
-        w_self = torch.cat(w_selfs, dim=2).permute(0, 2, 1)[:, :n]
-        return rw, sink, w_self
+            rw = torch.cat(outs, dim=1)[:, :n]
+            sink = torch.cat(sinks, dim=2).permute(0, 2, 1)[:, :n]
+            w_self = torch.cat(w_selfs, dim=2).permute(0, 2, 1)[:, :n]
+            return rw, sink, w_self
 
     def _delta_chunk_4d(
         self,
@@ -348,51 +349,67 @@ class ArbiterDeltaNet(nn.Module):
         s_prev: Tensor,
     ) -> tuple[Tensor, Tensor]:
         lc = qc.shape[2]
-        gs = gs_c.cumsum(dim=2)
-        gf = gf_c.cumsum(dim=2)
-        gtot = gs + gf.unsqueeze(-1)
+        with torch.amp.autocast(device_type=qc.device.type, enabled=False):
+            qc = qc.float()
+            kc = kc.float()
+            vc = vc.float()
+            gs_c = gs_c.float()
+            gf_c = gf_c.float()
+            bc = bc.float()
+            s_prev = s_prev.float()
 
-        gm = 0.5 * gs[:, :, -1:, :]
-        gs_rel = gs - gm
-        kn = l2_norm(kc, self.cfg.eps)
-        qn = l2_norm(qc, self.cfg.eps)
-        ke_s = kn * torch.exp(gs_rel)
-        kb_s = kn * torch.exp(-gs_rel)
-        qe_s = qn * torch.exp(gs_rel)
+            gs = gs_c.cumsum(dim=2)
+            gf = gf_c.cumsum(dim=2)
+            gtot = gs + gf.unsqueeze(-1)
 
-        tril = self.tril_c[:lc, :lc]
-        dgf = gf.unsqueeze(-1) - gf.unsqueeze(-2)
-        decay_f = torch.exp(dgf.masked_fill(~tril, -1e9)).masked_fill(~tril, 0.0)
+            gm = 0.5 * gs[:, :, -1:, :]
+            gs_rel = gs - gm
+            kn = l2_norm(kc, self.cfg.eps)
+            qn = l2_norm(qc, self.cfg.eps)
+            ke_s = kn * torch.exp(gs_rel)
+            kb_s = kn * torch.exp(-gs_rel)
+            qe_s = qn * torch.exp(gs_rel)
 
-        a_mat = torch.tril((ke_s @ kb_s.transpose(-1, -2)) * decay_f, diagonal=-1) * bc.unsqueeze(-1)
-        bm = bc.unsqueeze(-1) * (vc - (kn * torch.exp(gtot)) @ s_prev)
-        u = torch.linalg.solve_triangular(a_mat + self.eye_c[:lc, :lc], bm, upper=False, unitriangular=True)
+            tril = self.tril_c[:lc, :lc]
+            dgf = gf.unsqueeze(-1) - gf.unsqueeze(-2)
+            decay_f = torch.exp(dgf.masked_fill(~tril, -1e9)).masked_fill(~tril, 0.0)
 
-        tm = torch.tril((qe_s @ kb_s.transpose(-1, -2)) * decay_f, diagonal=0)
-        out = (qn * torch.exp(gtot)) @ s_prev + tm @ u
+            a_mat = torch.tril((ke_s @ kb_s.transpose(-1, -2)) * decay_f, diagonal=-1) * bc.unsqueeze(-1)
+            bm = bc.unsqueeze(-1) * (vc - (kn * torch.exp(gtot)) @ s_prev)
+            u = torch.linalg.solve_triangular(a_mat + self.eye_c[:lc, :lc], bm, upper=False, unitriangular=True)
 
-        g_end = gtot[:, :, -1, :]
-        k_end = kn * torch.exp(gtot[:, :, -1:, :] - gtot)
-        s_next = s_prev * torch.exp(g_end).unsqueeze(-1) + k_end.transpose(-1, -2) @ u
-        return out, s_next
+            tm = torch.tril((qe_s @ kb_s.transpose(-1, -2)) * decay_f, diagonal=0)
+            out = (qn * torch.exp(gtot)) @ s_prev + tm @ u
+
+            g_end = gtot[:, :, -1, :]
+            k_end = kn * torch.exp(gtot[:, :, -1:, :] - gtot)
+            s_next = s_prev * torch.exp(g_end).unsqueeze(-1) + k_end.transpose(-1, -2) @ u
+            return out, s_next
 
     def _sdm_chunk_scan(
         self, m_prev: Tensor, log_d: Tensor, u: Tensor, q: Tensor, v: Tensor
     ) -> tuple[Tensor, Tensor]:
         lc = log_d.shape[2]
-        cum_l = log_d.cumsum(dim=2)
-        y_inter = torch.einsum("bhcn,bhnd->bhcd", q * cum_l.exp(), m_prev)
+        with torch.amp.autocast(device_type=m_prev.device.type, enabled=False):
+            m_prev = m_prev.float()
+            log_d = log_d.float()
+            u = u.float()
+            q = q.float()
+            v = v.float()
 
-        tril = self.tril_sdm[:lc, :lc].view(1, 1, lc, lc, 1)
-        dl = cum_l.unsqueeze(3) - cum_l.unsqueeze(2)
-        decay_pair = dl.masked_fill(~tril, -1e9).exp().masked_fill(~tril, 0.0)
-        qk = torch.einsum("bhcn,bhcsn,bhsn->bhcs", q, decay_pair, u)
-        y = y_inter + torch.matmul(qk, v)
+            cum_l = log_d.cumsum(dim=2)
+            y_inter = torch.einsum("bhcn,bhnd->bhcd", q * cum_l.exp(), m_prev)
 
-        l_end = cum_l[:, :, -1:]
-        e_end = (l_end - cum_l).exp()
-        m_next = l_end.squeeze(2).exp().unsqueeze(-1) * m_prev + torch.einsum("bhcn,bhcd->bhnd", e_end * u, v)
-        return y, m_next
+            tril = self.tril_sdm[:lc, :lc].view(1, 1, lc, lc, 1)
+            dl = cum_l.unsqueeze(3) - cum_l.unsqueeze(2)
+            decay_pair = dl.masked_fill(~tril, -1e9).exp().masked_fill(~tril, 0.0)
+            qk = torch.einsum("bhcn,bhcsn,bhsn->bhcs", q, decay_pair, u)
+            y = y_inter + torch.matmul(qk, v)
+
+            l_end = cum_l[:, :, -1:]
+            e_end = (l_end - cum_l).exp()
+            m_next = l_end.squeeze(2).exp().unsqueeze(-1) * m_prev + torch.einsum("bhcn,bhcd->bhnd", e_end * u, v)
+            return y, m_next
 
     def forward(self, x: Tensor) -> Tensor:
         if x.ndim != 3 or x.shape[-1] != self.d_model:
@@ -522,80 +539,81 @@ class ArbiterDeltaNet(nn.Module):
         k_ring = state.k_ring.scatter(1, write_idx, kb.unsqueeze(1))
         v_ring = state.v_ring.scatter(1, write_idx, vb.unsqueeze(1))
 
-        read_idx = ((pos[:, None] - self.win_tau[None, :]) % w)[:, :, None, None].expand(b, w, h, e)
-        k_win = k_ring.gather(1, read_idx).float()
-        v_win = v_ring.gather(1, read_idx).float()
-        qw = q.float()
-        if self.cfg.win_l2n:
-            qw = l2_norm(qw, self.cfg.eps)
-            k_win = l2_norm(k_win, self.cfg.eps)
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            read_idx = ((pos[:, None] - self.win_tau[None, :]) % w)[:, :, None, None].expand(b, w, h, e)
+            k_win = k_ring.gather(1, read_idx).float()
+            v_win = v_ring.gather(1, read_idx).float()
+            qw = q.float()
+            if self.cfg.win_l2n:
+                qw = l2_norm(qw, self.cfg.eps)
+                k_win = l2_norm(k_win, self.cfg.eps)
 
-        cnt = (state.step_count + 1).clamp(max=w)
-        sc = torch.einsum("bhe,bwhe->bhw", qw, k_win) * self.tau.float().view(1, h, 1) + self.age_bias.float().unsqueeze(0)
-        sc = sc.masked_fill(~(self.win_tau[None, :] < cnt[:, None])[:, None, :], float("-inf"))
-        weights = torch.softmax(torch.cat((sc, x.new_zeros((b, h, 1), dtype=torch.float32)), dim=2), dim=2)
-        rw = torch.einsum("bhw,bwhe->bhe", weights[:, :, :w], v_win)
-        sink = weights[:, :, w]
-        w_self = weights[:, :, 0]
+            cnt = (state.step_count + 1).clamp(max=w)
+            sc = torch.einsum("bhe,bwhe->bhw", qw, k_win) * self.tau.float().view(1, h, 1) + self.age_bias.float().unsqueeze(0)
+            sc = sc.masked_fill(~(self.win_tau[None, :] < cnt[:, None])[:, None, :], float("-inf"))
+            weights = torch.softmax(torch.cat((sc, x.new_zeros((b, h, 1), dtype=torch.float32)), dim=2), dim=2)
+            rw = torch.einsum("bhw,bwhe->bhe", weights[:, :, :w], v_win)
+            sink = weights[:, :, w]
+            w_self = weights[:, :, 0]
 
-        nerr = self._compute_nerr(v, vb.float(), rw, w_self)
-        bg = self.bgate(x3).float().reshape(b, h)
-        rt = torch.sigmoid(self.rlin(x3).float().reshape(b, h))
-        b_logits = bg + self.ub.float() * nerr
+            nerr = self._compute_nerr(v, vb.float(), rw, w_self)
+            bg = self.bgate(x3).float().reshape(b, h)
+            rt = torch.sigmoid(self.rlin(x3).float().reshape(b, h))
+            b_logits = bg + self.ub.float() * nerr
 
-        archive_parts: list[Tensor] = []
-        dense_s_next: Optional[Tensor] = None
-        sparse_m_next: Optional[Tensor] = None
+            archive_parts: list[Tensor] = []
+            dense_s_next: Optional[Tensor] = None
+            sparse_m_next: Optional[Tensor] = None
 
-        if self.n_dense > 0:
-            assert state.dense_s is not None
-            g_slow, g_flush = self._dense_decay_parts(x3, b, 1)
-            g_tot = g_slow[:, 0] + g_flush[:, 0].unsqueeze(-1)
-            beta_d = (self.cfg.bmax * torch.sigmoid(b_logits[:, :self.n_dense]))[:, :, None, None]
-            kn = l2_norm(k[:, :self.n_dense].float(), self.cfg.eps)
-            qn = l2_norm(q[:, :self.n_dense].float(), self.cfg.eps)
-            vf_d = v[:, :self.n_dense].float()
-            decayed = state.dense_s.float() * torch.exp(g_tot).unsqueeze(-1)
-            km = torch.matmul(kn.unsqueeze(2), decayed).squeeze(2)
-            dense_s_next = decayed + beta_d * kn.unsqueeze(-1) * (vf_d - km).unsqueeze(2)
-            yd_dense = torch.matmul(dense_s_next.transpose(-1, -2), qn.unsqueeze(-1)).squeeze(-1)
-            archive_parts.append(yd_dense)
+            if self.n_dense > 0:
+                assert state.dense_s is not None
+                g_slow, g_flush = self._dense_decay_parts(x3, b, 1)
+                g_tot = g_slow[:, 0] + g_flush[:, 0].unsqueeze(-1)
+                beta_d = (self.cfg.bmax * torch.sigmoid(b_logits[:, :self.n_dense]))[:, :, None, None]
+                kn = l2_norm(k[:, :self.n_dense].float(), self.cfg.eps)
+                qn = l2_norm(q[:, :self.n_dense].float(), self.cfg.eps)
+                vf_d = v[:, :self.n_dense].float()
+                decayed = state.dense_s.float() * torch.exp(g_tot).unsqueeze(-1)
+                km = torch.matmul(kn.unsqueeze(2), decayed).squeeze(2)
+                dense_s_next = decayed + beta_d * kn.unsqueeze(-1) * (vf_d - km).unsqueeze(2)
+                yd_dense = torch.matmul(dense_s_next.transpose(-1, -2), qn.unsqueeze(-1)).squeeze(-1)
+                archive_parts.append(yd_dense)
 
-        if self.n_sparse > 0:
-            assert (
-                state.sparse_m is not None
-                and self.sdm_wk is not None
-                and self.sdm_wq is not None
-                and self.sdm_wa is not None
-                and self.sdm_a_log is not None
-                and self.sdm_dt_bias is not None
-            )
-            hs, p = self.n_sparse, self.cfg.pkm_dim
-            k_raw = self.sdm_wk(x).float().reshape(b, hs, 2, p)
-            q_raw = self.sdm_wq(x).float().reshape(b, hs, 2, p)
-            w_scores, w_idx = product_key_topk(k_raw[..., 0, :], k_raw[..., 1, :], self.w_sparse)
-            r_scores, r_idx = product_key_topk(q_raw[..., 0, :], q_raw[..., 1, :], self.r_sparse)
-            w_val = F.softmax(w_scores, dim=-1).unsqueeze(-1)
-            r_val = F.softmax(r_scores, dim=-1).unsqueeze(-1)
+            if self.n_sparse > 0:
+                assert (
+                    state.sparse_m is not None
+                    and self.sdm_wk is not None
+                    and self.sdm_wq is not None
+                    and self.sdm_wa is not None
+                    and self.sdm_a_log is not None
+                    and self.sdm_dt_bias is not None
+                )
+                hs, p = self.n_sparse, self.cfg.pkm_dim
+                k_raw = self.sdm_wk(x).float().reshape(b, hs, 2, p)
+                q_raw = self.sdm_wq(x).float().reshape(b, hs, 2, p)
+                w_scores, w_idx = product_key_topk(k_raw[..., 0, :], k_raw[..., 1, :], self.w_sparse)
+                r_scores, r_idx = product_key_topk(q_raw[..., 0, :], q_raw[..., 1, :], self.r_sparse)
+                w_val = F.softmax(w_scores, dim=-1).unsqueeze(-1)
+                r_val = F.softmax(r_scores, dim=-1).unsqueeze(-1)
 
-            a_param = self.sdm_a_log.float().exp().view(1, hs, 1, 1)
-            dt = F.softplus(self.sdm_wa(x).float() + self.sdm_dt_bias.float().view(1, hs)).view(b, hs, 1, 1)
-            alpha_s = torch.exp((-a_param * dt).clamp(min=-20.0))
-            beta_s = torch.sigmoid(b_logits[:, self.n_dense:]).view(b, hs, 1, 1)
+                a_param = self.sdm_a_log.float().exp().view(1, hs, 1, 1)
+                dt = F.softplus(self.sdm_wa(x).float() + self.sdm_dt_bias.float().view(1, hs)).view(b, hs, 1, 1)
+                alpha_s = torch.exp((-a_param * dt).clamp(min=-20.0))
+                beta_s = torch.sigmoid(b_logits[:, self.n_dense:]).view(b, hs, 1, 1)
 
-            wi_exp = w_idx.unsqueeze(-1).expand(-1, -1, -1, e)
-            ri_exp = r_idx.unsqueeze(-1).expand(-1, -1, -1, e)
-            vf_s = v[:, self.n_dense:].float().unsqueeze(2)
-            m_prev = state.sparse_m.float()
-            m_tilde = alpha_s * torch.gather(m_prev, 2, wi_exp)
-            m_new = m_tilde + beta_s * w_val * (vf_s - m_tilde)
-            sparse_m_next = m_prev.scatter(2, wi_exp, m_new)
-            yd_sparse = (r_val * torch.gather(sparse_m_next, 2, ri_exp)).sum(dim=2)
-            archive_parts.append(yd_sparse)
+                wi_exp = w_idx.unsqueeze(-1).expand(-1, -1, -1, e)
+                ri_exp = r_idx.unsqueeze(-1).expand(-1, -1, -1, e)
+                vf_s = v[:, self.n_dense:].float().unsqueeze(2)
+                m_prev = state.sparse_m.float()
+                m_tilde = alpha_s * torch.gather(m_prev, 2, wi_exp)
+                m_new = m_tilde + beta_s * w_val * (vf_s - m_tilde)
+                sparse_m_next = m_prev.scatter(2, wi_exp, m_new)
+                yd_sparse = (r_val * torch.gather(sparse_m_next, 2, ri_exp)).sum(dim=2)
+                archive_parts.append(yd_sparse)
 
-        yd = rms_norm(archive_parts[0] if len(archive_parts) == 1 else torch.cat(archive_parts, dim=1), self.cfg.eps)
-        og = F.silu(self.ogate(x3).float().reshape(b, h, e))
-        comb = (rw + (sink * rt).unsqueeze(-1) * (yd - rw)) * og
+            yd = rms_norm(archive_parts[0] if len(archive_parts) == 1 else torch.cat(archive_parts, dim=1), self.cfg.eps)
+            og = F.silu(self.ogate(x3).float().reshape(b, h, e))
+            comb = (rw + (sink * rt).unsqueeze(-1) * (yd - rw)) * og
         next_hist = torch.cat((state.conv_hist[:, 1:].to(qkv.dtype), qkv), dim=1).to(ring_dt)
         next_state = ArbiterDeltaNetState(
             dense_s=dense_s_next,

@@ -41,6 +41,19 @@ class ArbiterGDN2Config:
     ring_dtype: torch.dtype = torch.bfloat16
     eps: float = 1e-6
 
+    def __post_init__(self) -> None:
+        if self.n_heads < 1:
+            raise ValueError(f"n_heads ({self.n_heads}) must be >= 1.")
+        if self.d_model % self.n_heads != 0:
+            raise ValueError(f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads}).")
+        if self.window_size < 1 or self.chunk_size < 1 or self.n_layers < 1:
+            raise ValueError("window_size, chunk_size, and n_layers must be >= 1.")
+        if self.chunk_size * 0.5 > 64.0:
+            raise ValueError(
+                f"chunk_size * 0.5 = {self.chunk_size * 0.5:.1f} exceeds "
+                "FP32 safe ceiling (64.0) for _delta_chunk_forward."
+            )
+
 
 class ArbiterGDN2State(NamedTuple):
     S: Tensor               # (B, H, E, E) float32
@@ -97,8 +110,24 @@ class ArbiterGDN2Mixer(nn.Module):
 
         self.reset_parameters()
 
+    def _register_static_buffers(self) -> None:
+        dev = self.out_proj.weight.device
+        c = self.C
+        w = self.W
+        j = c + w - 1
+        cj = torch.arange(c, device=dev)[:, None] - torch.arange(j, device=dev)[None, :] + (w - 1)
+        self.register_buffer("win_cj", cj.clamp(0, w - 1), persistent=False)
+        self.register_buffer("win_band", (cj >= 0) & (cj <= w - 1), persistent=False)
+        self.register_buffer("win_js", torch.arange(j, device=dev), persistent=False)
+        self.register_buffer("win_c_idx", torch.arange(c, device=dev), persistent=False)
+        self.register_buffer("win_self_j", torch.arange(c, device=dev) + (w - 1), persistent=False)
+        self.register_buffer("tril_c_strict", torch.ones((c, c), device=dev, dtype=torch.bool).tril(-1), persistent=False)
+        self.register_buffer("tril_c_causal", torch.ones((c, c), device=dev, dtype=torch.bool).tril(0), persistent=False)
+        self.register_buffer("eye_c", torch.eye(c, device=dev, dtype=torch.float32), persistent=False)
+
     def reset_parameters(self) -> None:
         """Exact v5/v6 ArbiterDeltaNet initialization (zero-init gate weights, ogate/dgate bias=1.0)."""
+        self._register_static_buffers()
         std = 0.02
         nn.init.normal_(self.qkv.weight, std=std)
         nn.init.normal_(self.conv_w, std=std)
@@ -149,39 +178,68 @@ class ArbiterGDN2Mixer(nn.Module):
         conv_hist = torch.zeros(batch_size, 3, 3 * self.D, device=device, dtype=self.cfg.ring_dtype)
         return ArbiterGDN2State(S, k_ring, v_ring, step_count, conv_hist)
 
-    def _swa_forward(self, q: Tensor, k_ring: Tensor, v_ring: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Exact causal sliding-window attention (W=75) with age bias and 0-logit sink."""
-        B, L, H, E = q.shape
+    def _swa_forward(
+        self,
+        q: Tensor,
+        k_ring_seq: Tensor,
+        v_ring_seq: Tensor,
+        k_prefix: Tensor | None = None,
+        v_prefix: Tensor | None = None,
+        step_count: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Exact chunked 4D causal sliding-window attention (W=75) with age bias and 0-logit sink."""
+        B, L, H, _ = q.shape
         device = q.device
-        # Pad left by W-1 zeros for clean sliding window unfold
-        k_pad = F.pad(k_ring.float(), (0, 0, 0, 0, self.W - 1, 0))  # (B, L+W-1, H, E)
-        v_pad = F.pad(v_ring.float(), (0, 0, 0, 0, self.W - 1, 0))
-        # Unfold along time -> (B, L, H, E, W) -> (B, L, H, W, E)
-        k_win = k_pad.unfold(1, self.W, 1).permute(0, 1, 2, 4, 3)
-        v_win = v_pad.unfold(1, self.W, 1).permute(0, 1, 2, 4, 3)
+        C = self.C
+        W = self.W
+        pad = (-L) % C
+        L_pad = L + pad
+        J = C + W - 1
 
-        # Age index: newest token (lag 0) is at index W-1; oldest (lag W-1) is at index 0
-        # age_bias[h, age] where age=0 is lag 0 -> flip along W so index W-1 gets age=0
-        age_b = self.age_bias.flip(-1).view(1, 1, H, self.W)
-        tau = self.tau.float().view(1, 1, H, 1)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            qp = F.pad(q.float(), (0, 0, 0, 0, 0, pad))
+            k_seq_f = k_ring_seq.float()
+            v_seq_f = v_ring_seq.float()
+            if k_prefix is not None and v_prefix is not None and W > 1:
+                kp = torch.cat([k_prefix.float(), k_seq_f], dim=1)
+                vp = torch.cat([v_prefix.float(), v_seq_f], dim=1)
+                if pad > 0:
+                    kp = F.pad(kp, (0, 0, 0, 0, 0, pad))
+                    vp = F.pad(vp, (0, 0, 0, 0, 0, pad))
+            else:
+                kp = F.pad(k_seq_f, (0, 0, 0, 0, W - 1, pad))
+                vp = F.pad(v_seq_f, (0, 0, 0, 0, W - 1, pad))
 
-        scores = (q.float().unsqueeze(-2) * k_win).sum(dim=-1) * tau + age_b  # (B, L, H, W)
-        # Mask out padded positions before t=0
-        t_idx = torch.arange(L, device=device).view(1, L, 1, 1)
-        pos_in_win = torch.arange(self.W, device=device).view(1, 1, 1, self.W)  # 0..W-1
-        lag = (self.W - 1) - pos_in_win  # W-1 down to 0
-        valid = lag <= t_idx
-        scores = scores.masked_fill(~valid, -1e9)
+            bias = self.age_bias.float()[:, self.win_cj]  # (H, C, J)
+            tau = self.tau.float().view(1, H, 1, 1)
+            sink_zero = q.new_zeros((B, H, C, 1), dtype=torch.float32)
 
-        # Append single 0-logit attention sink
-        sink_logit = torch.zeros(B, L, H, 1, device=device, dtype=torch.float32)
-        probs = F.softmax(torch.cat([scores, sink_logit], dim=-1), dim=-1)  # (B, L, H, W+1)
-        attn = probs[..., : self.W]        # (B, L, H, W)
-        sink_p = probs[..., self.W]        # (B, L, H)
-        w_self = attn[..., self.W - 1]     # (B, L, H) lag-0 self-attention weight
+            if step_count is not None:
+                sc_b = step_count.to(device=device, dtype=torch.long).view(B, 1)
+            else:
+                sc_b = None
 
-        rw = (attn.unsqueeze(-1) * v_win).sum(dim=-2)  # (B, L, H, E)
-        return rw, sink_p, w_self
+            outs, sinks, w_selfs = [], [], []
+            for s in range(0, L_pad, C):
+                qc = qp[:, s:s + C]
+                ks = kp[:, s:s + J]
+                vs = vp[:, s:s + J]
+                scores = torch.einsum("bche,bjhe->bhcj", qc, ks) * tau + bias.unsqueeze(0)
+                if sc_b is not None:
+                    hist_valid = ((self.win_js.unsqueeze(0) + s + sc_b) >= (W - 1))[:, None, None, :]
+                else:
+                    hist_valid = ((self.win_js + s) >= (W - 1))[None, None, None, :]
+                valid = self.win_band[None, None] & hist_valid
+                scores = scores.masked_fill(~valid, float("-inf"))
+                weights = F.softmax(torch.cat([scores, sink_zero], dim=-1), dim=-1)
+                outs.append(torch.einsum("bhcj,bjhe->bche", weights[:, :, :, :J], vs))
+                sinks.append(weights[:, :, :, J])
+                w_selfs.append(weights[:, :, self.win_c_idx, self.win_self_j])
+
+            rw = torch.cat(outs, dim=1)[:, :L]
+            sink_p = torch.cat(sinks, dim=2).permute(0, 2, 1)[:, :L]
+            w_self = torch.cat(w_selfs, dim=2).permute(0, 2, 1)[:, :L]
+            return rw, sink_p, w_self
 
     def _delta_chunk_forward(
         self,
@@ -197,67 +255,73 @@ class ArbiterGDN2Mixer(nn.Module):
         B, L, H, E = q.shape
         C = self.C
         device = q.device
-        S = S_init.clone()
-        outs = []
 
-        eye_cache: dict[int, Tensor] = {}
-        for start in range(0, L, C):
-            end = min(start + C, L)
-            cl = end - start
-            qc = q[:, start:end].permute(0, 2, 1, 3)        # (B, H, cl, E)
-            kc = k[:, start:end].permute(0, 2, 1, 3)
-            ec = e[:, start:end].permute(0, 2, 1, 3)
-            zc = z[:, start:end].permute(0, 2, 1, 3)
-            gsc = g_slow[:, start:end].permute(0, 2, 1, 3)  # (B, H, cl, E)
-            gfc = g_flush[:, start:end].permute(0, 2, 1)    # (B, H, cl)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            q = q.float()
+            k = k.float()
+            e = e.float()
+            z = z.float()
+            g_slow = g_slow.float()
+            g_flush = g_flush.float()
+            S = S_init.float().clone()
+            outs = []
 
-            Gs = torch.cumsum(gsc, dim=2)                   # (B, H, cl, E) in [-32, 0]
-            Gf = torch.cumsum(gfc, dim=2)                   # (B, H, cl)
-            G_mid = 0.5 * Gs[:, :, -1:, :]                  # (B, H, 1, E)
-            G_rel = Gs - G_mid                              # (B, H, cl, E) in [-16, +16]
+            for start in range(0, L, C):
+                end = min(start + C, L)
+                cl = end - start
+                qc = q[:, start:end].permute(0, 2, 1, 3)        # (B, H, cl, E)
+                kc = k[:, start:end].permute(0, 2, 1, 3)
+                ec = e[:, start:end].permute(0, 2, 1, 3)
+                zc = z[:, start:end].permute(0, 2, 1, 3)
+                gsc = g_slow[:, start:end].permute(0, 2, 1, 3)  # (B, H, cl, E)
+                gfc = g_flush[:, start:end].permute(0, 2, 1)    # (B, H, cl)
 
-            exp_pos = torch.exp(G_rel)                      # (B, H, cl, E)
-            exp_neg = torch.exp(-G_rel)                     # (B, H, cl, E)
-            G_tot = Gs + Gf.unsqueeze(-1)                   # (B, H, cl, E)
-            exp_tot = torch.exp(G_tot)                      # (B, H, cl, E)
+                Gs = torch.cumsum(gsc, dim=2)                   # (B, H, cl, E) in [-32, 0]
+                Gf = torch.cumsum(gfc, dim=2)                   # (B, H, cl)
+                G_mid = 0.5 * Gs[:, :, -1:, :]                  # (B, H, 1, E)
+                G_rel = Gs - G_mid                              # (B, H, cl, E) in [-16, +16]
 
-            # Strictly 4D flush pairwise decay exp(Gf[i] - Gf[j])
-            df = Gf.unsqueeze(-1) - Gf.unsqueeze(-2)        # (B, H, cl, cl)
-            mask_strict = torch.tril(torch.ones(cl, cl, device=device, dtype=torch.bool), diagonal=-1)
-            mask_causal = torch.tril(torch.ones(cl, cl, device=device, dtype=torch.bool), diagonal=0)
-            exp_df_strict = torch.exp(df.masked_fill(~mask_strict, -1e9)) * mask_strict
-            exp_df_causal = torch.exp(df.masked_fill(~mask_causal, -1e9)) * mask_causal
+                exp_pos = torch.exp(G_rel)                      # (B, H, cl, E)
+                exp_neg = torch.exp(-G_rel)                     # (B, H, cl, E)
+                G_tot = Gs + Gf.unsqueeze(-1)                   # (B, H, cl, E)
+                exp_tot = torch.exp(G_tot)                      # (B, H, cl, E)
 
-            # Strictly 4D A = tril((e_left @ k_right^T) * exp(Gf[i]-Gf[j]), -1)
-            e_left = ec * exp_pos
-            k_right = kc * exp_neg
-            A = torch.matmul(e_left, k_right.transpose(-1, -2)) * exp_df_strict
+                # Strictly 4D flush pairwise decay exp(Gf[i] - Gf[j])
+                df = Gf.unsqueeze(-1) - Gf.unsqueeze(-2)        # (B, H, cl, cl)
+                mask_strict = self.tril_c_strict[:cl, :cl]
+                mask_causal = self.tril_c_causal[:cl, :cl]
+                exp_df_strict = torch.exp(df.masked_fill(~mask_strict, -1e9)) * mask_strict
+                exp_df_causal = torch.exp(df.masked_fill(~mask_causal, -1e9)) * mask_causal
 
-            # Right-hand side B_m = z_c - (e_c * exp(G_tot)) @ S
-            Bm = zc - torch.matmul(ec * exp_tot, S)         # (B, H, cl, E)
+                # Strictly 4D A = tril((e_left @ k_right^T) * exp(Gf[i]-Gf[j]), -1)
+                e_left = ec * exp_pos
+                k_right = kc * exp_neg
+                A = torch.matmul(e_left, k_right.transpose(-1, -2)) * exp_df_strict
 
-            if cl not in eye_cache:
-                eye_cache[cl] = torch.eye(cl, device=device, dtype=torch.float32)
-            L_mat = eye_cache[cl] + A
-            U = torch.linalg.solve_triangular(L_mat, Bm, upper=False, unitriangular=True)  # (B, H, cl, E)
+                # Right-hand side B_m = z_c - (e_c * exp(G_tot)) @ S
+                Bm = zc - torch.matmul(ec * exp_tot, S)         # (B, H, cl, E)
 
-            # Output y_c = (q_c * exp(G_tot)) @ S + ((q_left @ k_right^T) * exp_df_causal) @ U
-            q_left = qc * exp_pos
-            QK = torch.matmul(q_left, k_right.transpose(-1, -2)) * exp_df_causal
-            yc = torch.matmul(qc * exp_tot, S) + torch.matmul(QK, U)  # (B, H, cl, E)
-            outs.append(yc.permute(0, 2, 1, 3))
+                L_mat = self.eye_c[:cl, :cl] + A
+                U = torch.linalg.solve_triangular(L_mat, Bm, upper=False, unitriangular=True)  # (B, H, cl, E)
 
-            # End-of-chunk state update
-            G_end = G_tot[:, :, -1:, :]                     # (B, H, 1, E)
-            exp_end = torch.exp(G_end)                      # (B, H, 1, E)
-            exp_rem = torch.exp(G_end - G_tot)              # (B, H, cl, E)
-            S = exp_end.transpose(-1, -2) * S + torch.matmul((kc * exp_rem).transpose(-1, -2), U)
+                # Output y_c = (q_c * exp(G_tot)) @ S + ((q_left @ k_right^T) * exp_df_causal) @ U
+                q_left = qc * exp_pos
+                QK = torch.matmul(q_left, k_right.transpose(-1, -2)) * exp_df_causal
+                yc = torch.matmul(qc * exp_tot, S) + torch.matmul(QK, U)  # (B, H, cl, E)
+                outs.append(yc.permute(0, 2, 1, 3))
 
-        return torch.cat(outs, dim=1), S
+                # End-of-chunk state update
+                G_end = G_tot[:, :, -1:, :]                     # (B, H, 1, E)
+                exp_end = torch.exp(G_end)                      # (B, H, 1, E)
+                exp_rem = torch.exp(G_end - G_tot)              # (B, H, cl, E)
+                S = exp_end.transpose(-1, -2) * S + torch.matmul((kc * exp_rem).transpose(-1, -2), U)
+
+            return torch.cat(outs, dim=1), S
 
     def forward(self, x: Tensor, state: ArbiterGDN2State | None = None) -> tuple[Tensor, ArbiterGDN2State]:
         B, L, D = x.shape
         device = x.device
+        has_prior_state = state is not None
         if state is None:
             state = self.init_state(B, device)
 
@@ -265,27 +329,37 @@ class ArbiterGDN2Mixer(nn.Module):
         qkv_raw = self.qkv(x).to(self.cfg.ring_dtype)       # (B, L, 3*D)
         qkv_cat = torch.cat([state.conv_hist, qkv_raw], dim=1)  # (B, L+3, 3*D)
         new_conv_hist = qkv_cat[:, -3:, :].detach()
-        qkv_c = F.conv1d(
-            qkv_cat.float().transpose(1, 2),
-            self.conv_w.float(),
-            self.conv_b.float(),
-            groups=3 * D,
-        ).transpose(1, 2)
-        qkv_c = F.silu(qkv_c)
-        q, k, v = qkv_c.chunk(3, dim=-1)
-        q = _l2_norm(q.view(B, L, self.H, self.E), self.cfg.eps)
-        k = _l2_norm(k.view(B, L, self.H, self.E), self.cfg.eps)
-        v = v.view(B, L, self.H, self.E)
+        with torch.amp.autocast(device_type=device.type, enabled=False):
+            qkv_c = F.conv1d(
+                qkv_cat.float().transpose(1, 2),
+                self.conv_w.float(),
+                self.conv_b.float(),
+                groups=3 * D,
+            ).transpose(1, 2)
+            qkv_c = F.silu(qkv_c)
+            q, k, v = qkv_c.chunk(3, dim=-1)
+            q = _l2_norm(q.view(B, L, self.H, self.E), self.cfg.eps)
+            k = _l2_norm(k.view(B, L, self.H, self.E), self.cfg.eps)
+            v = v.view(B, L, self.H, self.E)
 
-        k_ring_seq = k.to(self.cfg.ring_dtype)
-        v_ring_seq = v.to(self.cfg.ring_dtype)
-        k_use = k_ring_seq.float()
-        v_use = v_ring_seq.float()
+            k_ring_seq = k.to(self.cfg.ring_dtype)
+            v_ring_seq = v.to(self.cfg.ring_dtype)
+            k_use = k_ring_seq.float()
+            v_use = v_ring_seq.float()
 
         # Tier-1 SWA arbiter
         nerr = None
         if self.cfg.use_window:
-            rw, sink_p, w_self = self._swa_forward(q, k_ring_seq, v_ring_seq)
+            if has_prior_state and state.k_ring is not None and state.v_ring is not None:
+                k_prefix = state.k_ring[:, 1:]
+                v_prefix = state.v_ring[:, 1:]
+                sc_prior = state.step_count
+            else:
+                k_prefix = v_prefix = sc_prior = None
+            rw, sink_p, w_self = self._swa_forward(
+                q, k_ring_seq, v_ring_seq,
+                k_prefix=k_prefix, v_prefix=v_prefix, step_count=sc_prior,
+            )
             if self.cfg.use_nerr:
                 if self.cfg.causal_nerr:
                     rw_past = (rw - w_self.unsqueeze(-1) * v_use) / (1.0 - w_self).clamp(min=self.cfg.eps).unsqueeze(-1)
